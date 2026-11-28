@@ -83,6 +83,12 @@ def market_tracker():
 
         upload_file(w=WorkspaceClient(), local_path=path, data_path=os.environ["DATA_DIR"])
 
+    @task
+    def upload_to_azure(path: str):
+        from market_tracker.azure.upload import create_adls_client, upload_to_adls
+
+        upload_to_adls(create_adls_client(), local_path=path, data_path=os.environ["DATA_DIR"])
+
     compute_daily_prices = SparkSubmitOperator(
         task_id="compute_daily_prices",
         application="/opt/airflow/src/market_tracker/spark/jobs/daily_prices.py",
@@ -98,10 +104,11 @@ def market_tracker():
     def process_ticker(ticker: str):
         path = fetch(ticker)
         loaded = load(path)
-        uploaded = upload_to_databricks(path)
+        uploaded_databricks = upload_to_databricks(path)
+        upload_to_azure(path)
 
         loaded >> compute_daily_prices
-        uploaded >> databricks_medallion
+        uploaded_databricks >> databricks_medallion
 
     (check_trading_day() >> init_schema() >> process_ticker.expand(ticker=TICKERS))
 
