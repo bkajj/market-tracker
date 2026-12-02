@@ -81,6 +81,13 @@ x-airflow-common:
        "host": "${DATABRICKS_HOST}",
        "password": "${DATABRICKS_TOKEN}"}
 
+    # Azure
+    AZURE_ADLS_URL: ${AZURE_ADLS_URL}
+    AZURE_TENANT_ID: ${AZURE_TENANT_ID}
+    AZURE_CLIENT_ID: ${AZURE_CLIENT_ID}
+    AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET}
+
+
     # yamllint disable rule:line-length
     # Use simple http server on scheduler for health checks
     # See https://airflow.apache.org/docs/apache-airflow/stable/administration-and-deployment/logging-monitoring/check-health.html#scheduler-health-check-server

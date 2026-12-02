@@ -3,9 +3,11 @@ from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
 
+from market_tracker.common import list_local_files
+
 logger = logging.getLogger(__name__)
 
-DATABRICKS_BASEPATH = "/Volumes/workspace/market_bronze/raw"
+DATABRICKS_BASEPATH = "/Volumes/workspace/bronze/raw"
 
 
 def upload_file(
@@ -31,12 +33,7 @@ def backfill_bronze(
 ):
     w = WorkspaceClient()
 
-    root = Path(f"{data_path}/raw")
-    pattern = f"intraday/interval={interval}/ticker={ticker}/date={date}.json"
-    files = list(root.glob(pattern))
-    if not files:
-        logger.warning("no local files detected to upload")
-
+    files = list_local_files(data_path=data_path, date=date, interval=interval, ticker=ticker)
     for p in files:
         upload_file(w, p, data_path, databricks_basepath)
 
