@@ -7,7 +7,7 @@ from market_tracker.common import list_local_files
 
 logger = logging.getLogger(__name__)
 
-DATABRICKS_BASEPATH = "/Volumes/workspace/market_bronze/raw"
+DATABRICKS_BASEPATH = "/Volumes/workspace/bronze/raw"
 
 
 def upload_file(
