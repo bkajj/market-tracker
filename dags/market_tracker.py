@@ -4,9 +4,10 @@ from pathlib import Path
 
 import pendulum
 import yaml
+from airflow.exceptions import AirflowSkipException
 from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
 from airflow.providers.databricks.operators.databricks import DatabricksRunNowOperator
-from airflow.sdk import dag, task, task_group
+from airflow.sdk import Param, dag, task, task_group
 
 API_DELAY_DAYS = 4
 
@@ -20,6 +21,7 @@ def _load_config() -> dict:
 CONFIG = _load_config()
 TICKERS = CONFIG["tickers"]
 INTERVAL = CONFIG["interval"]
+DATABRICKS_TARGET = CONFIG["databricks_target"]
 
 
 @dag(
@@ -33,6 +35,7 @@ INTERVAL = CONFIG["interval"]
         "retry_delay": timedelta(minutes=5),
     },
     tags=["market-tracker"],
+    params={"databricks_target": Param(DATABRICKS_TARGET, enum=["free", "azure"])},
 )
 def market_tracker():
 
@@ -76,12 +79,24 @@ def market_tracker():
         engine.dispose()
 
     @task
-    def upload_to_databricks(path: str):
+    def upload_to_databricks(path: str, params=None):
+        if params["databricks_target"] != "free":
+            raise AirflowSkipException(f"databricks_target is {params['databricks_target']!r}")
+
         from databricks.sdk import WorkspaceClient
 
         from market_tracker.databricks.upload import upload_file
 
         upload_file(w=WorkspaceClient(), local_path=path, data_path=os.environ["DATA_DIR"])
+
+    @task
+    def upload_to_azure(path: str, params=None):
+        if params["databricks_target"] != "azure":
+            raise AirflowSkipException(f"databricks_target is {params['databricks_target']!r}")
+
+        from market_tracker.azure.upload import create_adls_client, upload_to_adls
+
+        upload_to_adls(create_adls_client(), local_path=path, data_path=os.environ["DATA_DIR"])
 
     compute_daily_prices = SparkSubmitOperator(
         task_id="compute_daily_prices",
@@ -94,14 +109,22 @@ def market_tracker():
         task_id="databricks_medallion", job_id=os.environ["DATABRICKS_MEDALLION_JOB_ID"]
     )
 
+    azure_medallion = DatabricksRunNowOperator(
+        task_id="azure_databricks_medallion",
+        databricks_conn_id="databricks_azure",
+        job_id=os.environ["AZURE_DATABRICKS_MEDALLION_JOB_ID"],
+    )
+
     @task_group
     def process_ticker(ticker: str):
         path = fetch(ticker)
         loaded = load(path)
-        uploaded = upload_to_databricks(path)
+        uploaded_databricks = upload_to_databricks(path)
+        uploaded_azure = upload_to_azure(path)
 
         loaded >> compute_daily_prices
-        uploaded >> databricks_medallion
+        uploaded_databricks >> databricks_medallion
+        uploaded_azure >> azure_medallion
 
     (check_trading_day() >> init_schema() >> process_ticker.expand(ticker=TICKERS))
 
