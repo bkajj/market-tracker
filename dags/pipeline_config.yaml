@@ -3,3 +3,5 @@
 tickers:
   - AAPL
 interval: minute #minute, hour
+
+databricks_target: free # azure, free
