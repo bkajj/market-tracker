@@ -9,3 +9,7 @@ venv/
 #airflow
 logs/
 config/
+
+.terraform/
+*.tfstate*
+*.tfvars
