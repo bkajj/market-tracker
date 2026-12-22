@@ -106,13 +106,14 @@ def market_tracker():
     )
 
     databricks_medallion = DatabricksRunNowOperator(
-        task_id="databricks_medallion", job_id=os.environ["DATABRICKS_MEDALLION_JOB_ID"]
+        task_id="databricks_medallion",
+        job_name="market_tracker_medallion",
     )
 
     azure_medallion = DatabricksRunNowOperator(
         task_id="azure_databricks_medallion",
         databricks_conn_id="databricks_azure",
-        job_id=os.environ["AZURE_DATABRICKS_MEDALLION_JOB_ID"],
+        job_name="market_tracker_medallion",
     )
 
     @task_group

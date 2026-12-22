@@ -15,5 +15,6 @@ def list_local_files(
     files = list(root.glob(pattern))
     if not files:
         logger.warning("no local files detected to upload")
+        logger.warning(f"root: {root.resolve()}")
 
     return files
