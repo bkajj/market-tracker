@@ -1,0 +1,39 @@
+resources:
+  jobs:
+    market_tracker_medallion:
+      name: market_tracker_medallion
+      tasks:
+        - task_key: bronze
+          environment_key: Default
+          notebook_task:
+            notebook_path: ../databricks/notebooks/01_bronze.ipynb
+
+        - task_key: silver
+          depends_on:
+            - task_key: bronze
+          environment_key: Default
+          notebook_task:
+            notebook_path: ../databricks/notebooks/02_silver.ipynb
+
+        - task_key: gold
+          depends_on:
+            - task_key: silver
+          environment_key: Default
+          notebook_task:
+            notebook_path: ../databricks/notebooks/03_gold.ipynb
+
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+      email_notifications:
+        on_failure:
+          - ${var.notify_email}
+      environments:
+        - environment_key: Default
+          spec:
+            environment_version: "6"
+      max_concurrent_runs: 1
+      performance_target: STANDARD
+      queue:
+        enabled: true
+      
