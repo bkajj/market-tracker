@@ -2,16 +2,17 @@
 
 ![CI](https://github.com/bkajj/market-tracker/actions/workflows/ci.yaml/badge.svg)
 
-Batch pipeline that ingests intraday stock prices from the [stockdata.org](https://www.stockdata.org/) API and builds daily candles with metrics. Raw files are processed along two paths: a self-hosted one (PostgreSQL + Apache Spark) and a lakehouse one (Delta Lake, bronze/silver/gold) that runs either on Databricks Free Edition or on Azure (ADLS Gen2 + Azure Databricks), chosen by a DAG parameter. Orchestrated with Apache Airflow 3, running in Docker Compose.
+Batch pipeline that ingests intraday stock prices from the [stockdata.org](https://www.stockdata.org/) API and builds daily candles with metrics. Raw files are processed along two paths: a self-hosted one (PostgreSQL + Apache Spark) and a lakehouse one (Delta Lake, bronze/silver/gold) that runs either on Databricks Free Edition or on Azure (ADLS Gen2 + Azure Databricks), chosen by a DAG parameter. Orchestrated with Apache Airflow 3, running in Docker Compose. The Azure infrastructure is managed with Terraform and the Databricks Job with a Databricks Asset Bundle.
 
-**Stack:** Python · Airflow 3 · Spark 4 (PySpark) · Databricks · Delta Lake · Unity Catalog · Azure (ADLS Gen2, Azure Databricks, Entra ID) · PostgreSQL · SQLAlchemy · Docker · pytest · Ruff · GitHub Actions
+**Stack:** Python · Airflow 3 · Spark 4 (PySpark) · Databricks · Delta Lake · Unity Catalog · Azure (ADLS Gen2, Azure Databricks, Entra ID) · Terraform · Databricks Asset Bundles · PostgreSQL · SQLAlchemy · Docker · pytest · Ruff · GitHub Actions
 
 ## Key features
 
 - **Idempotent** - re-running a date doesn't duplicate rows; uploads overwrite, `COPY INTO` tracks loaded files, silver uses `MERGE`, gold and `daily_prices` are fully refreshed
 - **Backfills** - each run processes the day given by its `logical_date`
 - **Layered data** - raw files, intraday rows and daily candles are kept separately, locally and as a bronze/silver/gold medallion
-- **Portable lakehouse** - the same notebooks run on Databricks Free Edition and on Azure Databricks; switching is a config value, not a code change
+- **Portable lakehouse** - the same notebooks and Job definition run on Databricks Free Edition and on Azure Databricks
+- **Infrastructure as code** - Azure resources and Unity Catalog objects are defined in Terraform, and the Databricks Job in an Asset Bundle deployed to both workspaces
 - **Shared transformations** - the same Spark functions run on the local cluster and in Databricks
 - **Identity-based access** - no storage keys; separate identities for Airflow and Databricks, each with the minimum roles it needs
 - **Failure isolation** - each ticker is fetched, loaded, uploaded and retried independently, and the local and lakehouse paths don't block each other
@@ -22,6 +23,7 @@ Batch pipeline that ingests intraday stock prices from the [stockdata.org](https
 - [Architecture](#architecture)
 - [How it works](#how-it-works) - DAG tasks, lakehouse target, Spark job, Databricks lakehouse
 - [Azure deployment](#azure-deployment) - resources, identities and permissions, design decisions
+- [Infrastructure as code](#infrastructure-as-code) - Terraform, Databricks Asset Bundle
 - [Data issues found along the way](#data-issues-found-along-the-way)
 - [Setup](#setup) - local stack, Databricks Free Edition, Azure
 - [Usage](#usage) · [Development](#development) · [Project structure](#project-structure)
@@ -91,7 +93,7 @@ The `market_tracker` DAG runs daily at 22:00 UTC and processes one trading day p
 | `upload_to_databricks` | Uploads the raw file to a Unity Catalog volume in Databricks Free Edition (target `free`) |
 | `upload_to_azure` | Uploads the raw file to the `raw` container in ADLS Gen2 (target `azure`) |
 | `compute_daily_prices` | Submits the Spark job to the local cluster |
-| `databricks_medallion` | Triggers the Free Edition Databricks Job (bronze → silver → gold) and waits for it to finish |
+| `databricks_medallion` | Triggers the medallion Job (bronze → silver → gold) in Databricks Free Edition and waits for it to finish |
 | `azure_databricks_medallion` | Triggers the same Job in the Azure Databricks workspace |
 
 ### Choosing the lakehouse target
@@ -123,34 +125,61 @@ The same three notebooks run in both workspaces as a Databricks Job. Each layer 
 | Silver | `silver.intraday_candles` | `02_silver` (SQL) | One row per candle: nested array exploded, columns typed and renamed, timestamps converted to UTC, duplicates removed (latest file wins). Loaded with a conditional `MERGE` that only updates rows whose values changed |
 | Gold | `gold.daily_prices` | `03_gold` (PySpark) | Daily candles and metrics, one row per `(ticker, source_interval, date)`. Reuses `aggregate_daily` and `add_daily_metrics` from `market_tracker.spark.transformations`, so both paths share the same tested logic. Fully recomputed on every run, because metrics depend on previous days |
 
-The Jobs run the notebooks straight from this repository (Git source), so they always execute versioned code.
+The Job is deployed from this repository with a Databricks Asset Bundle (see [Infrastructure as code](#infrastructure-as-code)), so both workspaces run the same versioned code.
 
 ## Azure deployment
 
 | Resource | Purpose |
 |---|---|
 | Storage account (ADLS Gen2, hierarchical namespace, LRS) | `raw` container for raw API files, `lakehouse` container for Delta tables (`bronze/`, `silver/`, `gold/`) |
-| Azure Databricks workspace (Premium, serverless) | Runs the medallion Job |
+| Azure Databricks workspace (Premium) | Runs the medallion Job on serverless compute |
 | Access Connector for Azure Databricks | Managed identity Databricks uses to reach the storage account |
-| Unity Catalog | Storage credential, external locations for `raw` and `lakehouse`, catalog `market_tracker` with its managed location in `lakehouse`, external volume `bronze.raw` on the `raw` container |
+| Unity Catalog | Storage credential, external locations for `raw` (read-only) and `lakehouse`, catalog `market_tracker` with its managed location in `lakehouse`, external volume `bronze.raw` on the `raw` container |
 
-All resources are in one resource group in North Europe. Nothing uses storage account keys or personal tokens: every component authenticates with its own Entra ID identity.
+All resources are in one resource group in North Europe. Nothing uses storage account keys: every component authenticates with its own Entra ID identity.
 
 **Identities and permissions**
 
 | Identity | Used by | Permissions |
 |---|---|---|
 | `sp-market-tracker-airflow` (service principal) | Airflow | Storage Blob Data Contributor on the `raw` container only; added to the Databricks workspace with workspace access and **Can Manage Run** on the Job |
-| `ac-market-tracker` (managed identity of the Access Connector) | Databricks | Storage Blob Data **Reader** on `raw`, Storage Blob Data Contributor on `lakehouse`, Storage Blob Delegator on the storage account |
+| `ac-market-tracker-tf` (managed identity of the Access Connector) | Databricks | Storage Blob Data **Reader** on `raw`, Storage Blob Data Contributor on `lakehouse`, Storage Blob Delegator on the storage account |
+| Developer (Azure CLI login) | Terraform, bundle deployment | Owns the resources and the Job; the Job runs as its owner |
 
 **Design decisions**
 
-- **Raw is read-only for Databricks** - only Airflow can write raw files, so a bug in a notebook can't overwrite or delete the source data that every layer is rebuilt from
+- **Raw is read-only for Databricks** - only Airflow can write raw files, so a bug in a notebook can't overwrite or delete the source data that every layer is rebuilt from. This is enforced twice: by the Reader role in Azure and by a read-only external location in Unity Catalog
 - **Least privilege per identity** - roles are scoped to containers rather than the whole account. Storage Blob Delegator is the one account-level role: Databricks accesses files with short-lived SAS tokens signed by a user delegation key, and generating that key is an account-level permission that grants no data access by itself
-- **Serverless workspace** - no idle infrastructure (a classic workspace with secure cluster connectivity adds a NAT gateway that is billed even when nothing runs), and no dependence on the low vCPU quota of a free subscription
+- **Deploying and running are separate identities** - the developer deploys infrastructure and the Job, while Airflow can only upload raw files and run the Job, not change it
+- **No idle networking cost** - the workspace is created without secure cluster connectivity, so Azure doesn't add a NAT gateway that is billed even when nothing runs. Classic clusters would get public IPs, but none are used: the Job runs on serverless compute, which also avoids the low vCPU quota of a free subscription
 - **Separate lakehouse container** - the managed location of the catalog keeps Delta tables in my own storage instead of Databricks' default storage, with one sub-path per layer
 - **LRS redundancy** - raw files are also kept locally, so zone or geo redundancy isn't needed for this project
 - **Region** - Azure Databricks isn't available in Poland Central, and West Europe wasn't accepting new resources for this subscription, so everything runs in North Europe
+
+## Infrastructure as code
+
+### Terraform
+
+Everything in Azure and Unity Catalog is defined in `infra/`:
+
+| File | What it defines |
+|---|---|
+| `main.tf` | Resource group, storage account and containers, Access Connector, Databricks workspace, role assignments |
+| `databricks.tf` | Storage credential, external locations, Airflow service principal in the workspace, catalog, schemas, raw volume |
+| `providers.tf`, `variables.tf`, `outputs.tf` | Providers, inputs (subscription and service principal IDs), and outputs copied into `.env` (workspace URL, ADLS URL) |
+
+Both providers authenticate with the Azure CLI login of the person running Terraform. The Databricks provider points at the workspace created in the same configuration. State is kept locally and isn't committed, and subscription and service principal IDs live in a git-ignored `terraform.tfvars`.
+
+The environment was first built by hand in the portal, then rebuilt with Terraform alongside it. The pipeline was switched over before the manual resources were deleted, which is where the `-tf` suffix in resource names comes from.
+
+### Databricks Asset Bundle
+
+The medallion Job is defined once in `databricks.yml` and `resources/`, and deployed to both workspaces:
+
+- the `free` and `azure` targets select the workspace (Databricks CLI profile) and the `catalog` value
+- `databricks bundle deploy` uploads the project to the workspace, so the notebooks and `src/` (imported by the gold notebook) run in the deployed version
+- the `azure` target grants Airflow's service principal **Can Manage Run** on this Job only
+- environment-specific values (failure notification email, service principal ID) are bundle variables set through `BUNDLE_VAR_*` environment variables, so they aren't committed
 
 ## Data issues found along the way
 
@@ -183,24 +212,43 @@ The Spark master UI is at <http://localhost:8081> and the market database at `lo
 
 ### Databricks Free Edition (optional)
 
-Works on [Databricks Free Edition](https://www.databricks.com/learn/free-edition).
+Works on [Databricks Free Edition](https://www.databricks.com/learn/free-edition). Requires the [Databricks CLI](https://docs.databricks.com/aws/en/dev-tools/cli/install).
 
 1. Run `databricks/setup.sql` in the SQL editor to create the `bronze`, `silver` and `gold` schemas and the raw volume.
-2. Create a Job with three notebook tasks (`01_bronze` → `02_silver` → `03_gold`) from `databricks/notebooks/`, using this repository as the Git source, with the Job parameter `catalog = workspace`.
-3. Add to `.env`: `DATABRICKS_HOST`, `DATABRICKS_TOKEN` (personal access token) and `DATABRICKS_MEDALLION_JOB_ID`, then recreate the containers.
-4. Upload existing raw files once:
+2. Log in with the CLI:
+   ```bash
+   databricks auth login --host <workspace-url> --profile free
+   ```
+3. Set the bundle variables as environment variables and deploy the Job. Both variables are required by every target; on Free Edition the service principal ID isn't used, so any placeholder works:
+   ```bash
+   export BUNDLE_VAR_notify_email=you@example.com
+   export BUNDLE_VAR_airflow_sp_id=00000000-0000-0000-0000-000000000000
+   databricks bundle deploy -t free
+   ```
+4. Add to `.env`: `DATABRICKS_HOST` and `DATABRICKS_TOKEN` (a personal access token Airflow uses to run the Job), then recreate the containers.
+5. Upload existing raw files once:
    ```bash
    python -m market_tracker.databricks.upload
    ```
 
 ### Azure (optional)
 
-1. Create the storage account (ADLS Gen2) with `raw` and `lakehouse` containers, a Premium serverless Azure Databricks workspace and an Access Connector, and assign the roles listed in [Azure deployment](#azure-deployment).
-2. Register the `sp-market-tracker-airflow` app in Entra ID, give it a client secret, add it to the Databricks workspace and grant it **Can Manage Run** on the Job.
-3. In Unity Catalog, create the storage credential, external locations for both containers, the `market_tracker` catalog (managed location in `lakehouse`) with `bronze`, `silver` and `gold` schemas, and an external volume `bronze.raw` on the `raw` container.
-4. Create the same Job as on Free Edition, with `catalog = market_tracker`.
-5. Add to `.env`: `AZURE_ADLS_URL`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_DATABRICKS_HOST` and `AZURE_DATABRICKS_MEDALLION_JOB_ID`, then recreate the containers. Airflow uses the service principal both for uploads (`DefaultAzureCredential`) and for the `databricks_azure` connection.
-6. Upload existing raw files once with `backfill_adls_raw()` from `market_tracker.azure.upload`.
+Requires the Azure CLI, Terraform and the Databricks CLI.
+
+1. Register the `sp-market-tracker-airflow` app in Entra ID and give it a client secret.
+2. In `infra/`, copy `terraform.tfvars.example` to `terraform.tfvars` and fill in the subscription and service principal IDs. Then:
+   ```bash
+   az login
+   terraform init
+   terraform apply
+   ```
+3. Add an `azure` profile to `~/.databrickscfg` with the workspace URL (`terraform output databricks_workspace_url`) and `auth_type = azure-cli`, then deploy the Job:
+   ```bash
+   databricks bundle deploy -t azure
+   ```
+   `BUNDLE_VAR_airflow_sp_id` must be the application (client) ID of `sp-market-tracker-airflow`.
+4. Add to `.env`: `AZURE_ADLS_URL` and `AZURE_DATABRICKS_HOST` (from `terraform output`), `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`, then recreate the containers. Airflow uses the service principal both for uploads (`DefaultAzureCredential`) and for the `databricks_azure` connection.
+5. Upload existing raw files once with `backfill_adls_raw()` from `market_tracker.azure.upload`.
 
 ## Usage
 
@@ -210,6 +258,11 @@ docker compose exec airflow-scheduler airflow dags test market_tracker 2026-09-2
 
 # Backfill a date range
 docker compose exec airflow-scheduler airflow backfill create --dag-id market_tracker --from-date 2026-09-01 --to-date 2026-09-30
+
+# Validate, deploy and run the Databricks Job (target free or azure)
+databricks bundle validate -t azure
+databricks bundle deploy -t azure
+databricks bundle run -t azure market_tracker_medallion
 ```
 
 The target day is the run date minus `API_DELAY_DAYS` (4), so pick run dates accordingly. To run once against the other lakehouse, trigger the DAG manually and change `databricks_target` in the form.
@@ -234,9 +287,18 @@ Spark tests need Java 17 or 21. Tests use no database or network access. Databri
 
 ```
 dags/                       # DAG definition and pipeline config
+databricks.yml              # Databricks Asset Bundle: variables and targets (free, azure)
+resources/                  # medallion Job definition
 databricks/
 ├── setup.sql               # Unity Catalog schemas and raw volume (Free Edition)
 └── notebooks/              # 01_bronze, 02_silver, 03_gold (parameterised by catalog)
+infra/                      # Terraform
+├── main.tf                 # Azure resources and role assignments
+├── databricks.tf           # Unity Catalog objects and the Airflow service principal
+├── providers.tf
+├── variables.tf
+├── outputs.tf
+└── terraform.tfvars.example
 src/market_tracker/
 ├── fetch.py                # API client, writes raw files
 ├── load.py                 # loads raw files into PostgreSQL
@@ -259,6 +321,8 @@ tests/
 - `fetch` doesn't yet check that the returned range (`meta`) matches the requested day
 - A day with no data fails `load` and blocks the local Spark job (the lakehouse path still runs)
 - `daily_prices` and gold are fully recomputed instead of updated incrementally
-- The Databricks Jobs and the Azure resources are set up by hand, not in code; the Jobs run as their owner, while Airflow only triggers them
+- Terraform state is local; in a team it would move to a remote backend in Azure Storage with state locking
+- The Airflow service principal and its secret are created by hand; Terraform only references their IDs
+- Terraform and the bundle are deployed manually from the CLI
 - Secrets live in a git-ignored `.env`; in production they would move to Azure Key Vault (Airflow secrets backend and a Key Vault-backed Databricks secret scope)
-- Planned: range validation in ingestion, data quality checks, Databricks Asset Bundles, Terraform for the Azure resources, Key Vault, dbt transformations
+- Planned: range validation in ingestion, data quality checks, CI/CD for Terraform and the bundle with GitHub Actions (OIDC), scheduled ingestion with Azure Functions, Key Vault, dbt transformations
