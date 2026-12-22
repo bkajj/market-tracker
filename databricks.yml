@@ -1,0 +1,31 @@
+bundle:
+  name: market-tracker
+  
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    description: Unity Catalog used by the pipeline
+  notify_email:
+    description: Email to notify on job failure
+  airflow_sp_id:
+    description: Airflow's Service Principal application id
+
+targets:
+  free:
+    workspace:
+      profile: free
+    variables:
+      catalog: workspace
+  azure:
+    workspace:
+      profile: azure
+    resources:
+      jobs:
+        market_tracker_medallion:
+          permissions:
+            - service_principal_name: ${var.airflow_sp_id}
+              level: CAN_MANAGE_RUN
+    variables:
+      catalog: market_tracker
