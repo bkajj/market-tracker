@@ -1,3 +1,5 @@
 subscription_id = ""
 location        = "North Europe"
 airflow_sp_object_id = ""
+airflow_sp_application_id = ""
+databricks_host = ""

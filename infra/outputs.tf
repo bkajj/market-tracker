@@ -9,3 +9,7 @@ output "azure_adls_url" {
 output "databricks_ac_id" {
   value = azurerm_databricks_access_connector.main.id
 }
+
+output "airflow_sp_application_id" {
+  value = var.airflow_sp_application_id
+}
